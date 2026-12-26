@@ -1,5 +1,5 @@
-import { useMemo, useState, type FormEvent } from 'react'
-import { Barcode, Copy, Heart, Plus, Search, Settings2, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Barcode, ChevronDown, ChevronUp, Copy, Eye, EyeOff, Heart, History, Pencil, Plus, Search, Settings2, Trash2 } from 'lucide-react'
 import { BarcodeScanner } from '../components/diary/BarcodeScanner.tsx'
 import { FoodForm } from '../components/diary/FoodForm.tsx'
 import { Button } from '../components/ui/Button.tsx'
@@ -15,13 +15,13 @@ import {
   addWorkout,
   applyPlan,
   copyFoodLogs,
+  createMeasurementType,
   createFood,
   createMeal,
   deleteFood,
   deleteFoodLog,
   deleteFavorite,
   deleteMeal,
-  deleteMeasurement,
   deleteMeasurementType,
   deletePlan,
   deleteTag,
@@ -29,15 +29,18 @@ import {
   deleteWorkout,
   deleteWorkoutType,
   insertFoodLog,
+  insertFoodLogs,
   renameBrand,
   reorder,
   replaceRecipeIngredients,
   saveDaily,
+  saveCustomCatalogFood,
   saveMeasurementType,
   saveReminder,
   saveTag,
   saveWaterPreset,
   saveWorkoutType,
+  searchFoodCatalog,
   updateFood,
   updateMeal,
   updateMeasurementVisibility,
@@ -53,14 +56,19 @@ import {
   unitLabel,
 } from '../lib/nutrition.ts'
 import { lookupBarcode } from '../lib/openFoodFacts.ts'
-import { formatShortDate } from '../utils/dates.ts'
+import { getSupabase } from '../lib/supabase.ts'
+import { addIsoDays, formatShortDate } from '../utils/dates.ts'
 import { formatKcal, formatNumber } from '../utils/numbers.ts'
 import type { ComposerSeed, CyclePhase, FoodItem, FoodLog, FoodUnit, Intensity } from '../types/tracking.ts'
+import type { CatalogFoodInput } from '../lib/trackingDb.ts'
 
-type Panel = 'food' | 'workout' | 'water' | 'weight' | 'meal' | 'recipe' | 'plan' | 'measurement' | null
+type Panel = 'food' | 'workout' | 'water' | 'weight' | 'meal' | 'recipe' | 'plan' | 'measurement' | 'measurement-log' | null
+type AiFood = { name: string; grams: number; calories: number; protein: number; fat: number; carbs: number }
 
 export function DiaryPage() {
   const tracker = useTracker()
+  const trackerRun = tracker.run
+  const trackerUserId = tracker.userId
   const { profile } = useProfile()
   const [panel, setPanel] = useState<Panel>(null)
   const [mealId, setMealId] = useState<string | null>(null)
@@ -68,11 +76,21 @@ export function DiaryPage() {
   const [editingFoodId, setEditingFoodId] = useState<string | null>(null)
   const [foodSearch, setFoodSearch] = useState('')
   const [foodSeed, setFoodSeed] = useState<ComposerSeed | null>(null)
+  const [catalogFoods, setCatalogFoods] = useState<CatalogFoodInput[]>([])
+  const [foodMode, setFoodMode] = useState<'catalog' | 'ai'>('catalog')
+  const [aiDescription, setAiDescription] = useState('')
+  const [aiFoods, setAiFoods] = useState<AiFood[]>([])
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiError, setAiError] = useState('')
   const [scanOpen, setScanOpen] = useState(false)
   const [portion, setPortion] = useState('100')
   const [unit, setUnit] = useState('g')
   const [copySource, setCopySource] = useState('')
   const [manualWater, setManualWater] = useState('')
+  const [waterAmount, setWaterAmount] = useState('250')
+  const [waterPresetForm, setWaterPresetForm] = useState(false)
+  const [measurementLogId, setMeasurementLogId] = useState<string | null>(null)
+  const [measurementHistoryId, setMeasurementHistoryId] = useState<string | null>(null)
   const [mealName, setMealName] = useState('')
   const [planDate, setPlanDate] = useState(tracker.date)
   const [recipeName, setRecipeName] = useState('')
@@ -89,7 +107,8 @@ export function DiaryPage() {
   const foods = tracker.foods.filter((food) =>
     `${food.name} ${food.brand ?? ''}`.toLocaleLowerCase('uk').includes(foodSearch.toLocaleLowerCase('uk')),
   )
-  const selectedFood = tracker.foods.find((food) => food.id === foodId)
+  const selectedFood = tracker.foods.find((food) => food.id === foodId) ??
+    catalogFoods.map(catalogFoodItem).find((food) => food.id === foodId)
   const totals = logs.reduce(
     (sum, log) => ({
       kcal: sum.kcal + log.kcal,
@@ -115,6 +134,25 @@ export function DiaryPage() {
       ),
     [recipeParts, recipeYield],
   )
+  useEffect(() => {
+    if (panel !== 'food' || foodSeed || editingFoodId || foodMode !== 'catalog') return
+    let active = true
+    const timer = window.setTimeout(() => {
+      void searchFoodCatalog(foodSearch).then((result) => {
+        if (active) setCatalogFoods(result)
+      }).catch((reason: unknown) => {
+        if (active) {
+          setCatalogFoods([])
+          void trackerRun(async () => { throw reason })
+        }
+      })
+    }, 220)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
+  }, [editingFoodId, foodMode, foodSearch, foodSeed, panel, trackerRun, trackerUserId])
+
   function closePanel() {
     setPanel(null)
     setFoodId(null)
@@ -122,6 +160,11 @@ export function DiaryPage() {
     setFoodSeed(null)
     setFoodSearch('')
     setMealId(null)
+    setFoodMode('catalog')
+    setAiFoods([])
+    setAiError('')
+    setWaterPresetForm(false)
+    setMeasurementLogId(null)
     tracker.closeQuick()
   }
 
@@ -153,7 +196,7 @@ export function DiaryPage() {
         insertFoodLog(tracker.userId, {
           logDate: tracker.date,
           mealTypeId: targetMealId,
-          foodItemId: selectedFood.id,
+          foodItemId: selectedFood.id.startsWith('catalog:') ? null : selectedFood.id,
           name: selectedFood.name,
           ...value,
         }),
@@ -165,8 +208,14 @@ export function DiaryPage() {
     setPending(true)
     const ok = await tracker.run(
       async () => {
-        if (editId) await updateFood(tracker.userId, editId, value)
-        else await createFood(tracker.userId, value)
+        let foodItemId: string
+        if (editId) {
+          await updateFood(tracker.userId, editId, value)
+          foodItemId = editId
+        } else {
+          foodItemId = await createFood(tracker.userId, value)
+        }
+        await saveCustomCatalogFood(tracker.userId, value, foodItemId)
       },
       editId ? 'Продукт оновлено.' : 'Продукт додано.',
     )
@@ -296,6 +345,77 @@ export function DiaryPage() {
     )
   }
 
+  async function recognizeFoodWithAi() {
+    const description = aiDescription.trim()
+    if (!description) {
+      setAiError('Опишіть їжу, наприклад: «2 яйця і 150 г гречки».')
+      return
+    }
+    setAiLoading(true)
+    setAiError('')
+    try {
+      const { data: sessionData, error: sessionError } = await getSupabase().auth.getSession()
+      if (sessionError) throw new Error(sessionError.message)
+      const token = sessionData.session?.access_token
+      if (!token) throw new Error('Сесія завершилася. Увійдіть знову.')
+      const response = await fetch('/api/ai-food', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ description }),
+      })
+      let result: AiFood[] | { error?: string }
+      try {
+        result = await response.json() as AiFood[] | { error?: string }
+      } catch {
+        throw new Error('Сервер AI повернув некоректну відповідь. Перевірте конфігурацію деплою.')
+      }
+      if (!response.ok) throw new Error(!Array.isArray(result) ? result.error || 'Не вдалося розпізнати їжу.' : 'Не вдалося розпізнати їжу.')
+      if (!Array.isArray(result) || result.length === 0) {
+        throw new Error('AI не знайшов продуктів у цьому описі.')
+      }
+      setAiFoods(result)
+    } catch (reason) {
+      setAiError(reason instanceof Error ? reason.message : 'Не вдалося розпізнати їжу.')
+      setAiFoods([])
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  async function saveAiFoods() {
+    const targetMealId = mealId ?? tracker.quickMealId ?? meals[0]?.id
+    if (!targetMealId || aiFoods.length === 0) {
+      await tracker.run(async () => { throw new Error('Оберіть прийом їжі та розпізнайте продукти.') })
+      return
+    }
+    if (aiFoods.some((item) =>
+      !item.name.trim() || !(item.grams > 0) ||
+      ![item.calories, item.protein, item.fat, item.carbs].every((value) => Number.isFinite(value) && value >= 0),
+    )) {
+      await tracker.run(async () => { throw new Error('Перевірте кількість і КБЖВ розпізнаних продуктів.') })
+      return
+    }
+    await perform(
+      () => insertFoodLogs(tracker.userId, aiFoods.map((item) => ({
+        logDate: tracker.date,
+        mealTypeId: targetMealId,
+        foodItemId: null,
+        name: item.name.trim(),
+        grams: item.grams,
+        portion: item.grams,
+        unit: 'g',
+        kcal: item.calories,
+        proteinG: item.protein,
+        fatG: item.fat,
+        carbsG: item.carbs,
+      }))),
+      'Розпізнані страви додано до щоденника.',
+    )
+  }
+
   async function saveWeight(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -335,8 +455,38 @@ export function DiaryPage() {
     event.preventDefault()
     const name = mealName.trim()
     if (!name) return
-    await perform(() => createMeal(tracker.userId, name, tracker.meals.length + 1), 'Прийом їжі створено.')
-    setMealName('')
+    const ok = await tracker.run(() => createMeal(tracker.userId, name, tracker.meals.length + 1), 'Прийом їжі створено.')
+    if (ok) {
+      setMealName('')
+      closePanel()
+    }
+  }
+
+  async function saveNewMeasurementType(event: FormEvent<HTMLFormElement>) {
+      event.preventDefault()
+      const form = new FormData(event.currentTarget)
+      const name = String(form.get('name') ?? '').trim()
+      const unit = String(form.get('unit') ?? 'см')
+      const targetValue = String(form.get('target') ?? '').trim()
+      const rawValue = String(form.get('value') ?? '').trim()
+      const target = targetValue ? Number(targetValue.replace(',', '.')) : null
+      const value = rawValue ? Number(rawValue.replace(',', '.')) : null
+      if (!name || (target != null && (!Number.isFinite(target) || target <= 0)) ||
+          (value != null && (!Number.isFinite(value) || value <= 0))) {
+        await tracker.run(async () => { throw new Error('Перевірте назву, ціль і значення заміру.') })
+        return
+      }
+      await perform(async () => {
+        const id = await createMeasurementType(tracker.userId, {
+          name,
+          unit,
+          targetValue: target,
+          sortOrder: tracker.measurementTypes.length + 1,
+        })
+        if (value != null) {
+          await addMeasurement(tracker.userId, { logDate: tracker.date, measurementTypeId: id, value })
+        }
+      }, value == null ? 'Тип заміру створено.' : 'Замір створено й записано.')
   }
 
   return (
@@ -346,7 +496,7 @@ export function DiaryPage() {
         <div className="row-between">
           <div>
             <h2 className="text-lg font-semibold">Щоденник</h2>
-            <p className="hint">{formatShortDate(tracker.date)}</p>
+            <p className="hint">{diaryDateLabel(tracker.date, tracker.today)}</p>
           </div>
           <div className="row">
             <Button variant="secondary" onClick={() => tracker.setDate(tracker.today)}>Сьогодні</Button>
@@ -371,9 +521,13 @@ export function DiaryPage() {
             <article key={meal.id} className="meal-card stack">
               <div className="row-between">
                 <h3 className="font-semibold">{meal.name}</h3>
-                <div className="row">
-                  <Button variant="ghost" aria-label={`Додати до ${meal.name}`} onClick={() => showPanel('food', meal.id)}><Plus size={17} /> Їжа</Button>
-                  <Button variant="ghost" aria-label={`Налаштувати ${meal.name}`} onClick={() => manageMeal(meal.id)}><Settings2 size={17} /></Button>
+                <div className="row meal-actions">
+                  <Button variant="ghost" aria-label={`Додати їжу до ${meal.name}`} title="Додати їжу" onClick={() => showPanel('food', meal.id)}><Plus size={17} /></Button>
+                  <Button variant="ghost" aria-label={`Перейменувати ${meal.name}`} title="Перейменувати" onClick={() => renameMeal(meal.id)}><Pencil size={15} /></Button>
+                  <Button variant="ghost" aria-label={`Приховати ${meal.name}`} title="Приховати" onClick={() => void tracker.run(() => updateMeal(tracker.userId, meal.id, { isVisible: false }), 'Секцію приховано.')}><EyeOff size={16} /></Button>
+                  <Button variant="ghost" aria-label={`Перемістити ${meal.name} вгору`} title="Вгору" onClick={() => moveMeal(meal.id, -1)}><ChevronUp size={17} /></Button>
+                  <Button variant="ghost" aria-label={`Перемістити ${meal.name} вниз`} title="Вниз" onClick={() => moveMeal(meal.id, 1)}><ChevronDown size={17} /></Button>
+                  {!meal.isBuiltin ? <Button variant="ghost" aria-label={`Видалити ${meal.name}`} title="Видалити" onClick={() => deleteMealWithConfirmation(meal.id)}><Trash2 size={15} /></Button> : null}
                 </div>
               </div>
               {mealLogs.map((log) => (
@@ -396,7 +550,7 @@ export function DiaryPage() {
         {tracker.meals.filter((meal) => !meal.isVisible).map((meal) => (
           <div className="row-between" key={meal.id}>
             <span className="hint">{meal.name} · приховано</span>
-            <Button variant="secondary" onClick={() => void tracker.run(() => updateMeal(tracker.userId, meal.id, { isVisible: true }), 'Секцію відновлено.')}>Показати</Button>
+            <Button variant="ghost" aria-label={`Показати ${meal.name}`} title="Показати" onClick={() => void tracker.run(() => updateMeal(tracker.userId, meal.id, { isVisible: true }), 'Секцію відновлено.')}><Eye size={16} /></Button>
           </div>
         ))}
       </section>
@@ -418,16 +572,32 @@ export function DiaryPage() {
       ) : null}
 
       <section className="card stack">
-        <div className="row-between"><h2 className="text-lg font-semibold">Вода</h2><p>{formatNumber(currentWater)} / {formatNumber(tracker.waterGoalMl)} мл</p></div>
+        <div className="row-between"><h2 className="text-lg font-semibold">Вода</h2><div className="row"><p>{formatNumber(currentWater)} / {formatNumber(tracker.waterGoalMl)} мл</p><Button variant="secondary" onClick={() => showPanel('water')}><Plus size={16} /> Вода</Button></div></div>
         <div className="progress-track"><span style={{ width: `${Math.min(100, (currentWater / tracker.waterGoalMl) * 100)}%` }} /></div>
         <div className="row">
           {tracker.presets.map((preset) => (
             <div className="row" key={preset.id}>
               <Button variant="secondary" onClick={() => void tracker.run(() => addWater(tracker.userId, tracker.date, preset.amountMl), `Додано ${preset.amountMl} мл води.`)}>{preset.label}</Button>
-              <Button variant="ghost" aria-label={`Видалити кнопку ${preset.label}`} onClick={() => void tracker.run(() => deleteWaterPreset(tracker.userId, preset.id))}><Trash2 size={15} /></Button>
+              <Button variant="ghost" aria-label={`Видалити кнопку ${preset.label}`} title="Видалити швидку кнопку" onClick={() => {
+                if (confirm(`Видалити пресет води «${preset.label}»? Записану воду це не змінить.`)) {
+                  void tracker.run(() => deleteWaterPreset(tracker.userId, preset.id), 'Пресет видалено.')
+                }
+              }}><Trash2 size={15} /></Button>
             </div>
           ))}
-          <Button variant="secondary" onClick={() => showPanel('water')}><Plus size={16} /> Кнопка води</Button>
+          <Button variant="secondary" onClick={() => { setWaterPresetForm(true); showPanel('water') }}><Plus size={16} /> Свій пресет</Button>
+          <Button variant="ghost" onClick={() => {
+            const raw = prompt('Скільки мл відняти від денного підсумку?', '250')
+            if (raw == null) return
+            const amount = Number(raw.replace(',', '.'))
+            if (!Number.isFinite(amount) || amount <= 0) {
+              void tracker.run(async () => { throw new Error('Вкажіть об’єм більше нуля.') })
+              return
+            }
+            if (confirm(`Відняти ${formatNumber(amount)} мл від записаної води за цей день?`)) {
+              void tracker.run(() => addWater(tracker.userId, tracker.date, -amount), `${formatNumber(amount)} мл віднято.`)
+            }
+          }}>Відняти воду</Button>
           <TextField label="Додати мл" inputMode="numeric" value={manualWater} onChange={(event) => setManualWater(event.target.value)} />
           <Button onClick={() => {
             const amount = Number(manualWater)
@@ -460,9 +630,21 @@ export function DiaryPage() {
           <div className="row-between"><h3 className="font-semibold">Заміри</h3><Button variant="secondary" onClick={() => showPanel('measurement')}><Plus size={16} /> Додати замір</Button></div>
           {tracker.measurementTypes.filter((item) => !item.isHidden).map((type) => {
             const value = tracker.measurementLogs.find((item) => item.logDate === tracker.date && item.measurementTypeId === type.id)
-            return <div key={type.id} className="row-between log-row"><span>{type.name}: {value ? `${formatNumber(value.value, 1)} ${type.unit}` : '—'}</span><Button variant="ghost" onClick={() => manageMeasurement(type.id)}>Керувати</Button></div>
+            return <div key={type.id} className="row-between log-row"><span>{type.name}: {value ? `${formatNumber(value.value, 1)} ${type.unit}` : '—'}</span><div className="row meal-actions measure-actions">
+              <Button variant="ghost" aria-label={`Додати значення ${type.name}`} title="Записати замір" onClick={() => { setMeasurementLogId(type.id); setPanel('measurement-log') }}><Plus size={16} /></Button>
+              <Button variant="ghost" aria-label={`Історія заміру ${type.name}`} title="Історія" onClick={() => setMeasurementHistoryId(type.id)}><History size={16} /></Button>
+              <Button variant="ghost" aria-label={`Редагувати замір ${type.name}`} title="Редагувати" onClick={() => editMeasurementType(type.id)}><Pencil size={15} /></Button>
+              <Button variant="ghost" aria-label={`Приховати замір ${type.name}`} title="Приховати" onClick={() => void tracker.run(() => updateMeasurementVisibility(tracker.userId, type.id, true), 'Замір приховано.')}><EyeOff size={15} /></Button>
+              <Button variant="ghost" aria-label={`Перемістити ${type.name} вгору`} title="Вгору" onClick={() => moveMeasurement(type.id, -1)}><ChevronUp size={16} /></Button>
+              <Button variant="ghost" aria-label={`Перемістити ${type.name} вниз`} title="Вниз" onClick={() => moveMeasurement(type.id, 1)}><ChevronDown size={16} /></Button>
+              {!type.isBuiltin ? <Button variant="ghost" aria-label={`Видалити замір ${type.name}`} title="Видалити" onClick={() => {
+                if (confirm(`Видалити замір «${type.name}» разом з усією його історією?`)) {
+                  void tracker.run(() => deleteMeasurementType(tracker.userId, type.id), 'Тип заміру та його історію видалено.')
+                }
+              }}><Trash2 size={15} /></Button> : null}
+            </div></div>
           })}
-          {tracker.measurementTypes.filter((item) => item.isHidden).map((type) => <Button key={type.id} variant="ghost" onClick={() => void tracker.run(() => updateMeasurementVisibility(tracker.userId, type.id, false))}>Показати замір «{type.name}»</Button>)}
+          {tracker.measurementTypes.filter((item) => item.isHidden).map((type) => <div key={type.id} className="row-between log-row"><span className="hint">{type.name} · приховано</span><Button variant="ghost" aria-label={`Показати замір ${type.name}`} title="Показати" onClick={() => void tracker.run(() => updateMeasurementVisibility(tracker.userId, type.id, false), 'Замір відновлено.')}><Eye size={16} /></Button></div>)}
           {tracker.tags.filter((tag) => tag.isVisible).length ? <div className="row"><strong>Теги:</strong>{tracker.tags.filter((tag) => tag.isVisible).map((tag) => <span key={tag.id} className="row"><Button variant="secondary" onClick={() => void tracker.run(() => saveDaily(tracker.userId, tracker.date, { customValues: { ...(metric?.customValues ?? {}), [tag.id]: tag.kind === 'flag' ? !(metric?.customValues[tag.id] === true) : prompt(`Значення для «${tag.name}»`, String(metric?.customValues[tag.id] ?? '')) ?? '' } }))}>{tag.name}{metric?.customValues[tag.id] ? ' ✓' : ''}</Button><Button variant="ghost" aria-label={`Налаштувати тег ${tag.name}`} onClick={() => manageTag(tag.id)}><Settings2 size={15} /></Button></span>)}</div> : null}
           {tracker.tags.filter((tag) => !tag.isVisible).map((tag) => <Button key={tag.id} variant="ghost" onClick={() => void tracker.run(() => updateTagVisibility(tracker.userId, tag.id, true))}>Показати тег «{tag.name}»</Button>)}
           <div className="row">
@@ -501,6 +683,15 @@ export function DiaryPage() {
       </section>
 
       {activePanel ? renderPanel() : null}
+      {measurementHistoryId ? (() => {
+        const type = tracker.measurementTypes.find((item) => item.id === measurementHistoryId)
+        const history = tracker.measurementLogs
+          .filter((item) => item.measurementTypeId === measurementHistoryId)
+          .sort((a, b) => b.logDate.localeCompare(a.logDate))
+        return type ? <Modal title={`Історія · ${type.name}`} onClose={() => setMeasurementHistoryId(null)}>
+          {history.length ? <div className="stack">{history.map((item) => <div key={item.id} className="row-between log-row"><span>{formatShortDate(item.logDate)}</span><strong>{formatNumber(item.value, 1)} {type.unit}</strong></div>)}</div> : <p className="hint">Історія цього заміру поки порожня.</p>}
+        </Modal> : null
+      })() : null}
       {scanOpen ? <BarcodeScanner onClose={() => setScanOpen(false)} onCode={(code) => void handleBarcode(code)} /> : null}
     </div>
   )
@@ -514,6 +705,7 @@ export function DiaryPage() {
             foodSeed ? <div className="stack">{foodSeed.notFound ? <p className="banner banner-calm">У Open Food Facts не знайшлося повної картки. Перевірте дані або введіть продукт вручну.</p> : null}<FoodForm key={foodSeed.barcode ?? foodSeed.name ?? 'seed'} initial={draftFromSeed(foodSeed)} submitLabel="Зберегти продукт" pending={pending} onSubmit={(parsed) => void saveNewFood(parsed.value)} /></div> :
               selectedFood ? (
                 <form className="stack" onSubmit={(event) => void saveFoodLog(event)}>
+                  <Button variant="ghost" onClick={() => setFoodId(null)}>‹ До списку продуктів</Button>
                   <p className="hint">{selectedFood.brand ?? 'Власний продукт'} · на 100 г: {selectedFood.kcalPer100g} ккал, Б {selectedFood.proteinPer100g}, Ж {selectedFood.fatPer100g}, В {selectedFood.carbsPer100g}</p>
                   <TextField label="Кількість" inputMode="decimal" value={portion} onChange={(event) => setPortion(event.target.value)} />
                   <label className="label">Одиниця<select className="input" value={unit} onChange={(event) => setUnit(event.target.value)}>{foodUnits(selectedFood).map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label>
@@ -523,11 +715,38 @@ export function DiaryPage() {
               ) : (
                 <div className="stack">
                   <div className="row">
-                    <TextField label="Пошук продукту або бренду" value={foodSearch} onChange={(event) => setFoodSearch(event.target.value)} />
-                    <Button variant="secondary" onClick={() => setScanOpen(true)}><Barcode size={16} /> Сканувати</Button>
+                    <Button variant={foodMode === 'catalog' ? 'primary' : 'secondary'} onClick={() => setFoodMode('catalog')}>Пошук продуктів</Button>
+                    <Button variant={foodMode === 'ai' ? 'primary' : 'secondary'} onClick={() => setFoodMode('ai')}>Додати з AI</Button>
+                    {foodMode === 'catalog' ? <Button variant="secondary" onClick={() => setScanOpen(true)}><Barcode size={16} /> Сканувати</Button> : null}
                   </div>
-                  <div className="scroll-list">{foods.map((food) => <button key={food.id} className="action" onClick={() => { setFoodId(food.id); setUnit(food.defaultUnit); setPortion(food.defaultUnit === 'g' || food.defaultUnit === 'ml' ? '100' : '1') }}><Search size={16} /><span>{food.name}{food.brand ? ` · ${food.brand}` : ''} <small className="hint">{food.kcalPer100g} ккал / 100 г</small></span></button>)}</div>
-                  <Button variant="secondary" onClick={() => setFoodSeed({})}><Plus size={16} /> Створити продукт вручну</Button>
+                  {foodMode === 'catalog' ? <>
+                    <TextField label="Пошук продукту або бренду" value={foodSearch} onChange={(event) => setFoodSearch(event.target.value)} />
+                    <div className="scroll-list">
+                      {foods.map((food) => <button key={food.id} type="button" className="action" onClick={() => { setFoodId(food.id); setUnit(food.defaultUnit); setPortion(food.defaultUnit === 'g' || food.defaultUnit === 'ml' ? '100' : '1') }}><Search size={16} /><span>{food.name}{food.brand ? ` · ${food.brand}` : ''} <small className="hint">{food.kcalPer100g} ккал / 100 г</small></span></button>)}
+                      {catalogFoods.filter((item) => !tracker.foods.some((food) => food.name.toLocaleLowerCase('uk') === item.name.toLocaleLowerCase('uk'))).map((item) => <button key={`catalog:${item.id}`} type="button" className="action" onClick={() => { setFoodId(`catalog:${item.id}`); setUnit('g'); setPortion(String(item.servingSize || 100)) }}><Search size={16} /><span>{item.name}{item.isCustom ? ' · мій продукт' : ' · каталог'} <small className="hint">{formatNumber(item.calories * 100 / item.servingSize, 1)} ккал / 100 г</small></span></button>)}
+                      {foodSearch.trim() && foods.length === 0 && catalogFoods.length === 0 ? <p className="hint">Нічого не знайдено. Додайте власний продукт.</p> : null}
+                    </div>
+                    <Button variant="secondary" onClick={() => setFoodSeed({})}><Plus size={16} /> Додати свій продукт</Button>
+                  </> : <>
+                    <label className="label">Опишіть їжу<textarea className="input textarea" value={aiDescription} onChange={(event) => setAiDescription(event.target.value)} placeholder="Наприклад: 2 варені яйця, 150 г гречки, салат з помідорів" maxLength={5000} /></label>
+                    <p className="hint">Опис буде надіслано Gemini для приблизної оцінки. Перевірте дані перед збереженням.</p>
+                    <Button onClick={() => void recognizeFoodWithAi()} disabled={aiLoading}>{aiLoading ? 'Розпізнаю…' : 'Розпізнати'}</Button>
+                    {aiError ? <p className="banner banner-calm" role="alert">{aiError}</p> : null}
+                    {aiFoods.length ? <div className="stack">
+                      <p className="hint">Перевірте й за потреби змініть оцінки перед збереженням.</p>
+                      {aiFoods.map((item, index) => <div className="card stack" key={`${item.name}-${index}`}>
+                        <TextField label="Назва" value={item.name} onChange={(event) => setAiFoods(aiFoods.map((food, foodIndex) => foodIndex === index ? { ...food, name: event.target.value } : food))} />
+                        <div className="stat-grid">
+                          <TextField label="Грами" inputMode="decimal" value={Number.isFinite(item.grams) ? String(item.grams) : ''} onChange={(event) => patchAiFood(index, 'grams', event.target.value)} />
+                          <TextField label="Ккал" inputMode="decimal" value={Number.isFinite(item.calories) ? String(item.calories) : ''} onChange={(event) => patchAiFood(index, 'calories', event.target.value)} />
+                          <TextField label="Білки, г" inputMode="decimal" value={Number.isFinite(item.protein) ? String(item.protein) : ''} onChange={(event) => patchAiFood(index, 'protein', event.target.value)} />
+                          <TextField label="Жири, г" inputMode="decimal" value={Number.isFinite(item.fat) ? String(item.fat) : ''} onChange={(event) => patchAiFood(index, 'fat', event.target.value)} />
+                          <TextField label="Вуглеводи, г" inputMode="decimal" value={Number.isFinite(item.carbs) ? String(item.carbs) : ''} onChange={(event) => patchAiFood(index, 'carbs', event.target.value)} />
+                        </div>
+                      </div>)}
+                      <Button onClick={() => void saveAiFoods()}>Додати в {meals.find((meal) => meal.id === (mealId ?? tracker.quickMealId))?.name ?? 'прийом їжі'}</Button>
+                    </div> : null}
+                  </>}
                 </div>
               )}
         </Modal>
@@ -541,13 +760,32 @@ export function DiaryPage() {
       <TextField label="Нотатка" name="note" />
       <Button type="submit">Зберегти тренування</Button>
     </form></Modal>
-    if (activePanel === 'water') return <Modal title="Нова кнопка води" onClose={closePanel}><form className="stack" onSubmit={(event) => {
-      event.preventDefault()
-      const form = new FormData(event.currentTarget)
-      void perform(() => saveWaterPreset(tracker.userId, { label: String(form.get('label')), amountMl: Number(form.get('amount')), sortOrder: tracker.presets.length + 1 }), 'Кнопку додано.')
-    }}><TextField label="Підпис" name="label" placeholder="Моя пляшка" /><TextField label="Об’єм, мл" name="amount" inputMode="numeric" /><Button type="submit">Зберегти</Button></form></Modal>
+    if (activePanel === 'water') return <Modal title="Додати воду" onClose={closePanel}><div className="stack">
+      <p className="hint">Оберіть об’єм — лічильник води оновиться одразу.</p>
+      <div className="row">{tracker.presets.map((preset) => <Button key={preset.id} variant="secondary" onClick={() => void perform(() => addWater(tracker.userId, tracker.date, preset.amountMl), `Додано ${preset.amountMl} мл води.`)}>{preset.label} · {preset.amountMl} мл</Button>)}</div>
+      <div className="row"><TextField label="Інший об’єм, мл" inputMode="numeric" value={waterAmount} onChange={(event) => setWaterAmount(event.target.value)} /><Button onClick={() => {
+        const amount = Number(waterAmount)
+        if (!Number.isInteger(amount) || amount <= 0 || amount > 5000) {
+          void tracker.run(async () => { throw new Error('Вкажіть об’єм води від 1 до 5000 мл.') })
+          return
+        }
+        void perform(() => addWater(tracker.userId, tracker.date, amount), `Додано ${amount} мл води.`)
+      }}>Додати</Button></div>
+      <Button variant="ghost" onClick={() => setWaterPresetForm((value) => !value)}>{waterPresetForm ? 'Скасувати створення кнопки' : 'Створити власний пресет'}</Button>
+      {waterPresetForm ? <form className="stack" onSubmit={(event) => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        const label = String(form.get('label') ?? '').trim()
+        const amountMl = Number(form.get('amount'))
+        if (!label || !Number.isInteger(amountMl) || amountMl <= 0 || amountMl > 5000) {
+          void tracker.run(async () => { throw new Error('Вкажіть назву й об’єм пресету від 1 до 5000 мл.') })
+          return
+        }
+        void perform(() => saveWaterPreset(tracker.userId, { label, amountMl, sortOrder: tracker.presets.length + 1 }), 'Пресет води створено.')
+      }}><TextField label="Назва" name="label" placeholder="Моя пляшка" /><TextField label="Об’єм, мл" name="amount" inputMode="numeric" /><Button type="submit">Зберегти пресет</Button></form> : null}
+    </div></Modal>
     if (activePanel === 'weight') return <Modal title="Записати вагу" onClose={closePanel}><form className="stack" onSubmit={(event) => void saveWeight(event)}><TextField label="Вага, кг" name="weight" inputMode="decimal" defaultValue={metric?.weightKg == null ? '' : String(metric.weightKg)} /><Button type="submit">Зберегти</Button></form></Modal>
-    if (activePanel === 'meal') return <Modal title="Створити прийом їжі" onClose={closePanel}><form className="stack" onSubmit={(event) => void saveMeal(event)}><TextField label="Назва секції" value={mealName} onChange={(event) => setMealName(event.target.value)} placeholder="Перед тренуванням" /><Button type="submit">Створити</Button></form></Modal>
+    if (activePanel === 'meal') return <Modal title="Створити прийом їжі" onClose={closePanel}><form className="stack" onSubmit={(event) => void saveMeal(event)}><TextField label="Назва секції" value={mealName} onChange={(event) => setMealName(event.target.value)} placeholder="Перед тренуванням" required maxLength={40} /><Button type="submit">Створити</Button></form></Modal>
     if (activePanel === 'recipe') return <Modal title="Калькулятор рецептів" onClose={closePanel}><form className="stack" onSubmit={(event) => void saveRecipe(event)}>
       <TextField label="Назва страви" value={recipeName} onChange={(event) => setRecipeName(event.target.value)} />
       <div className="row"><label className="label">Інгредієнт<select className="input" value={recipeFood} onChange={(event) => setRecipeFood(event.target.value)}><option value="">Оберіть продукт</option>{tracker.foods.map((food) => <option key={food.id} value={food.id}>{food.name}</option>)}</select></label><TextField label="Кількість, г" inputMode="decimal" value={recipeGrams} onChange={(event) => setRecipeGrams(event.target.value)} /><Button variant="secondary" onClick={() => {
@@ -571,11 +809,20 @@ export function DiaryPage() {
       const macros = macrosForGrams(food, grams)
       void perform(() => addPlan(tracker.userId, { planDate, mealTypeId: targetMealId, foodItemId: food.id, name: food.name, grams, portion: grams, unit: 'g', ...macros }), 'Додано до плану.')
     }}>Додати до плану</Button></div></Modal>
-    if (activePanel === 'measurement') return <Modal title="Новий тип заміру" onClose={closePanel}><form className="stack" onSubmit={(event) => {
-      event.preventDefault()
-      const form = new FormData(event.currentTarget)
-      void perform(() => saveMeasurementType(tracker.userId, { name: String(form.get('name')), unit: String(form.get('unit')), targetValue: form.get('target') ? Number(form.get('target')) : null, sortOrder: tracker.measurementTypes.length + 1 }), 'Тип заміру створено.')
-    }}><TextField label="Назва" name="name" /><label className="label">Одиниця<select className="input" name="unit"><option>см</option><option>мм</option><option>%</option></select></label><TextField label="Ціль (необов’язково)" name="target" inputMode="decimal" /><Button type="submit">Створити</Button></form></Modal>
+    if (activePanel === 'measurement') return <Modal title="Новий тип заміру" onClose={closePanel}><form className="stack" onSubmit={(event) => void saveNewMeasurementType(event)}><TextField label="Назва" name="name" /><label className="label">Одиниця<select className="input" name="unit"><option>см</option><option>мм</option><option>%</option></select></label><TextField label="Ціль (необов’язково)" name="target" inputMode="decimal" /><TextField label={`Поточне значення на ${formatShortDate(tracker.date)} (необов’язково)`} name="value" inputMode="decimal" /><Button type="submit">Створити замір</Button></form></Modal>
+    if (activePanel === 'measurement-log') {
+      const type = tracker.measurementTypes.find((item) => item.id === measurementLogId)
+      return type ? <Modal title={`Записати замір · ${type.name}`} onClose={closePanel}><form className="stack" onSubmit={(event) => {
+        event.preventDefault()
+        const form = new FormData(event.currentTarget)
+        const value = Number(String(form.get('value') ?? '').replace(',', '.'))
+        if (!(value > 0) || !Number.isFinite(value)) {
+          void tracker.run(async () => { throw new Error('Вкажіть значення заміру більше нуля.') })
+          return
+        }
+        void perform(() => addMeasurement(tracker.userId, { logDate: tracker.date, measurementTypeId: type.id, value }), 'Замір записано.')
+      }}><p className="hint">Дата запису: {formatShortDate(tracker.date)}</p><TextField label={`Значення, ${type.unit}`} name="value" inputMode="decimal" defaultValue={String(tracker.measurementLogs.find((item) => item.measurementTypeId === type.id && item.logDate === tracker.date)?.value ?? '')} /><Button type="submit">Зберегти</Button></form></Modal> : null
+    }
     return null
   }
 
@@ -591,26 +838,35 @@ export function DiaryPage() {
     }), 'Додано в обране.')
   }
 
-  function manageMeal(id: string) {
+  function renameMeal(id: string) {
     const meal = tracker.meals.find((item) => item.id === id)
     if (!meal) return
-    const choice = prompt(`${meal.name}: введіть нову назву, ! щоб приховати, ↑ / ↓ для порядку або delete для видалення.`, meal.name)
-    if (choice == null) return
-    if (choice === '!') {
-      void tracker.run(() => updateMeal(tracker.userId, id, { isVisible: false }), 'Секцію приховано.')
-    } else if (choice === '↑' || choice === '↓') {
-      const ordered = [...tracker.meals].sort((a, b) => a.sortOrder - b.sortOrder)
-      const index = ordered.findIndex((item) => item.id === id)
-      const target = choice === '↑' ? index - 1 : index + 1
-      if (index >= 0 && target >= 0 && target < ordered.length) [ordered[index], ordered[target]] = [ordered[target], ordered[index]]
-      void tracker.run(() => reorder('meal_types', ordered.map((item) => item.id)))
-    } else if (choice.trim().toLocaleLowerCase() === 'delete' && !meal.isBuiltin) {
-      if (confirm(`Видалити секцію «${meal.name}»?`)) void tracker.run(() => deleteMeal(tracker.userId, id))
-    } else if (choice.trim()) {
-      void tracker.run(() => updateMeal(tracker.userId, id, { name: choice.trim() }), 'Секцію перейменовано.')
-    } else {
-      return
-    }
+    const name = prompt(`Нова назва секції «${meal.name}»:`, meal.name)?.trim()
+    if (name && name !== meal.name) void tracker.run(() => updateMeal(tracker.userId, id, { name }), 'Секцію перейменовано.')
+  }
+
+  function moveMeal(id: string, direction: -1 | 1) {
+    const ordered = [...tracker.meals].sort((a, b) => a.sortOrder - b.sortOrder)
+    const index = ordered.findIndex((item) => item.id === id)
+    const target = index + direction
+    if (index < 0 || target < 0 || target >= ordered.length) return
+    ;[ordered[index], ordered[target]] = [ordered[target], ordered[index]]
+    void tracker.run(() => reorder('meal_types', ordered.map((item) => item.id)), 'Порядок секцій оновлено.')
+  }
+
+  function deleteMealWithConfirmation(id: string) {
+    const meal = tracker.meals.find((item) => item.id === id)
+    if (!meal || !confirm(`Видалити секцію «${meal.name}»? Записи їжі буде перенесено в іншу секцію.`)) return
+    void tracker.run(() => deleteMeal(tracker.userId, id), 'Секцію видалено.')
+  }
+
+  function moveMeasurement(id: string, direction: -1 | 1) {
+    const ordered = [...tracker.measurementTypes].sort((a, b) => a.sortOrder - b.sortOrder)
+    const index = ordered.findIndex((item) => item.id === id)
+    const target = index + direction
+    if (index < 0 || target < 0 || target >= ordered.length) return
+    ;[ordered[index], ordered[target]] = [ordered[target], ordered[index]]
+    void tracker.run(() => reorder('measurement_types', ordered.map((item) => item.id)), 'Порядок замірів оновлено.')
   }
 
   async function manageFood() {
@@ -671,31 +927,34 @@ export function DiaryPage() {
     await tracker.run(() => saveWorkoutType(tracker.userId, { id, name: nextName, icon, met: met > 0 ? met : null, kcalPerMin: met > 0 ? null : kcalInput }), existing ? 'Тип тренування оновлено.' : 'Тип тренування створено.')
   }
 
-  function manageMeasurement(id: string) {
+  function editMeasurementType(id: string) {
     const type = tracker.measurementTypes.find((item) => item.id === id)
     if (!type) return
-    const value = prompt(`Записати ${type.name} (${type.unit}) за ${tracker.date} (порожньо — пропустити):`)
-    const numericValue = value?.trim() ? Number(value.replace(',', '.')) : null
-    if (numericValue != null && Number.isFinite(numericValue) && numericValue > 0) void tracker.run(() => addMeasurement(tracker.userId, { logDate: tracker.date, measurementTypeId: id, value: numericValue }))
-    const action = prompt(`${type.name}: edit — змінити назву/ціль, ↑ / ↓ — порядок, hide/show — видимість, delete — тип та історія.`)
-    if (action === 'hide') void tracker.run(() => updateMeasurementVisibility(tracker.userId, id, true))
-    if (action === 'show') void tracker.run(() => updateMeasurementVisibility(tracker.userId, id, false))
-    if (action === 'delete' && confirm('Видалити тип та його історію замірів?')) void tracker.run(() => deleteMeasurementType(tracker.userId, id))
-    if (action === 'edit') {
-      const name = prompt('Назва:', type.name)
-      const unit = prompt('Одиниця (см, мм, %):', type.unit)
-      const target = prompt('Ціль (порожньо — без цілі):', type.targetValue == null ? '' : String(type.targetValue))
-      if (name?.trim() && unit) void tracker.run(() => saveMeasurementType(tracker.userId, { id, name: name.trim(), unit, targetValue: target?.trim() ? Number(target.replace(',', '.')) : null, sortOrder: type.sortOrder }), 'Тип заміру оновлено.')
+    const name = prompt('Назва заміру:', type.name)?.trim()
+    if (!name) return
+    const unit = prompt('Одиниця (см, мм, %):', type.unit)?.trim()
+    if (!unit) return
+    const target = prompt('Ціль (порожньо — без цілі):', type.targetValue == null ? '' : String(type.targetValue))
+    if (target == null) return
+    const targetValue = target.trim() ? Number(target.replace(',', '.')) : null
+    if (targetValue != null && (!Number.isFinite(targetValue) || targetValue <= 0)) {
+      void tracker.run(async () => { throw new Error('Ціль має бути числом більше нуля.') })
+      return
     }
-    if (action === '↑' || action === '↓') {
-      const ordered = [...tracker.measurementTypes].sort((a, b) => a.sortOrder - b.sortOrder)
-      const index = ordered.findIndex((item) => item.id === id)
-      const target = action === '↑' ? index - 1 : index + 1
-      if (target >= 0 && target < ordered.length) [ordered[index], ordered[target]] = [ordered[target], ordered[index]]
-      void tracker.run(() => reorder('measurement_types', ordered.map((item) => item.id)))
-    }
-    const logged = tracker.measurementLogs.find((item) => item.logDate === tracker.date && item.measurementTypeId === id)
-    if (logged && action === 'remove-value') void tracker.run(() => deleteMeasurement(tracker.userId, logged.id))
+    void tracker.run(() => saveMeasurementType(tracker.userId, {
+      id,
+      name,
+      unit,
+      targetValue,
+      sortOrder: type.sortOrder,
+    }), 'Тип заміру оновлено.')
+  }
+
+  function patchAiFood(index: number, key: 'grams' | 'calories' | 'protein' | 'fat' | 'carbs', value: string) {
+    const number = value.trim() ? Number(value.replace(',', '.')) : Number.NaN
+    setAiFoods((current) => current.map((food, foodIndex) =>
+      foodIndex === index ? { ...food, [key]: number } : food,
+    ))
   }
 
   async function createTag() {
@@ -727,9 +986,20 @@ export function DiaryPage() {
     const text = prompt('Текст нагадування:')
     if (!text?.trim()) return
     const time = prompt('Час (ГГ:ХХ):', '09:00') ?? '09:00'
-    if (!/^\d{2}:\d{2}$/.test(time)) return
-    const permission = typeof Notification === 'undefined' ? 'unsupported' : await Notification.requestPermission()
-    if (permission !== 'granted') return
+    const [hour, minute] = time.split(':').map(Number)
+    if (!/^\d{2}:\d{2}$/.test(time) || hour > 23 || minute > 59) {
+      await tracker.run(async () => { throw new Error('Вкажіть час у форматі 24-годинного годинника, наприклад 09:00.') })
+      return
+    }
+    if (typeof Notification === 'undefined') {
+      await tracker.run(async () => { throw new Error('Цей браузер не підтримує сповіщення.') })
+      return
+    }
+    const permission = await Notification.requestPermission()
+    if (permission !== 'granted') {
+      await tracker.run(async () => { throw new Error('Дозвольте сповіщення у налаштуваннях браузера, щоб створити нагадування.') })
+      return
+    }
     await tracker.run(() => saveReminder(tracker.userId, { id: nutritionId(), time, days: [1, 2, 3, 4, 5, 6, 7], text: text.trim(), enabled: true }), 'Нагадування створено.')
   }
 }
@@ -761,6 +1031,33 @@ function foodUnits(food: FoodItem): Array<{ value: string; label: string }> {
 function displayUnit(log: FoodLog, foods: FoodItem[]): string {
   const customMeasure = foods.find((food) => food.id === log.foodItemId)?.measures.find((measure) => measure.id === log.unit)
   return customMeasure?.name ?? unitLabel(log.unit)
+}
+
+function catalogFoodItem(item: CatalogFoodInput): FoodItem {
+  const servingSize = item.servingSize > 0 ? item.servingSize : 100
+  const per100 = 100 / servingSize
+  return {
+    id: `catalog:${item.id}`,
+    name: item.name,
+    brand: null,
+    barcode: null,
+    kcalPer100g: item.calories * per100,
+    proteinPer100g: item.protein * per100,
+    fatPer100g: item.fat * per100,
+    carbsPer100g: item.carbs * per100,
+    isRecipe: false,
+    isTemplate: !item.isCustom,
+    defaultUnit: 'g',
+    servingGrams: null,
+    measures: [],
+  }
+}
+
+function diaryDateLabel(date: string, today: string): string {
+  if (date === today) return 'Сьогодні'
+  if (date === addIsoDays(today, -1)) return 'Вчора'
+  if (date === addIsoDays(today, 1)) return 'Завтра'
+  return formatShortDate(date)
 }
 
 function addDays(date: string, days: number) {

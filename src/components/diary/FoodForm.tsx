@@ -33,6 +33,15 @@ export function FoodForm({
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [measureName, setMeasureName] = useState('')
   const [measureGrams, setMeasureGrams] = useState('')
+  const servingGrams = parseDecimal(draft.servingGrams)
+  const servingNutrition = servingGrams != null && servingGrams > 0
+    ? {
+        kcal: parseDecimal(draft.kcal),
+        protein: parseDecimal(draft.protein),
+        fat: parseDecimal(draft.fat),
+        carbs: parseDecimal(draft.carbs),
+      }
+    : null
 
   function patch(partial: Partial<FoodDraft>) {
     setDraft((current) => ({ ...current, ...partial }))
@@ -98,6 +107,14 @@ export function FoodForm({
         error={errors.servingGrams}
         onChange={(event) => patch({ servingGrams: event.target.value })}
       />
+      {servingGrams != null && servingNutrition && Object.values(servingNutrition).every((value) => value != null) ? (
+        <p className="hint">
+          На порцію {servingGrams} г: {((servingNutrition.kcal ?? 0) * servingGrams / 100).toFixed(1)} ккал ·
+          {' '}Б {((servingNutrition.protein ?? 0) * servingGrams / 100).toFixed(1)} г ·
+          {' '}Ж {((servingNutrition.fat ?? 0) * servingGrams / 100).toFixed(1)} г ·
+          {' '}В {((servingNutrition.carbs ?? 0) * servingGrams / 100).toFixed(1)} г
+        </p>
+      ) : null}
       <div className="stack">
         <p className="label">Власні міри</p>
         {draft.measures.map((measure) => (

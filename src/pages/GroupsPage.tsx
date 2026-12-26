@@ -395,14 +395,14 @@ export function GroupsPage({ joinCode: routeJoinCode, onJoined }: { joinCode?: s
       })}
 
       {modal === 'create' ? <Modal title="Створити групу" onClose={() => setModal(null)}><form className="stack" onSubmit={(event) => void createGroup(event)}>
-        <TextField label="Назва групи" value={groupName} onChange={(event) => setGroupName(event.target.value)} />
+        <TextField label="Назва групи" value={groupName} onChange={(event) => setGroupName(event.target.value)} required maxLength={80} />
         <label className="label">Тип групи<select className="input" value={groupType} onChange={(event) => setGroupType(event.target.value as 'pair' | 'team')}><option value="pair">Пара · максимум 2 учасники</option><option value="team">Команда · для 3+ учасників</option></select></label>
         <PrivacyChoices value={visibility} onChange={setVisibility} measurementTypes={measurementTypes} />
         <Button type="submit" disabled={pending}>{pending ? 'Створюю…' : 'Підтвердити приватність і створити'}</Button>
       </form></Modal> : null}
 
       {modal === 'join' ? <Modal title="Приєднатися до групи" onClose={() => { setModal(null); setJoinPreview(null) }}><form className="stack" onSubmit={(event) => void previewInvite(event)}>
-        <TextField label="Код із запрошення" value={joinCode} onChange={(event) => setJoinCode(event.target.value.toUpperCase())} placeholder="8 символів" maxLength={8} />
+        <TextField label="Код із запрошення" value={joinCode} onChange={(event) => setJoinCode(event.target.value.toUpperCase())} placeholder="8 символів" minLength={8} maxLength={8} required />
         <Button type="submit" variant="secondary" disabled={pending}>Перевірити запрошення</Button>
         {joinPreview ? <div className="stack">
           <p className="banner">Група «{joinPreview.name}» · {joinPreview.type === 'pair' ? 'пара' : 'команда'} · учасників: {joinPreview.member_count}</p>

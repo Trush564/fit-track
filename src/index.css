@@ -452,6 +452,42 @@ input {
   background: rgb(12 18 16 / 45%);
 }
 
+.dialog {
+  position: fixed;
+  z-index: 41;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  gap: 1rem;
+  width: min(94vw, 40rem);
+  max-height: min(90dvh, 52rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: 1.2rem;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+}
+
+.meal-actions {
+  flex-wrap: nowrap;
+  gap: 0.1rem;
+}
+
+.meal-actions .btn {
+  min-width: 2rem;
+  padding-inline: 0.35rem;
+}
+
+.measure-actions {
+  max-width: 10rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .sheet {
   position: fixed;
   z-index: 41;

@@ -479,6 +479,61 @@ function foodRow(userId: string, input: FoodInput, withBarcode: boolean): Row {
   return row
 }
 
+export type CatalogFoodInput = {
+  id: string
+  name: string
+  calories: number
+  protein: number
+  fat: number
+  carbs: number
+  servingSize: number
+  isCustom: boolean
+}
+
+export async function searchFoodCatalog(query: string): Promise<CatalogFoodInput[]> {
+  const search = query.trim().replace(/[%_]/g, '')
+  if (!search) return []
+  const { data, error } = await getSupabase()
+    .from('food_catalog')
+    .select('id,name,calories,protein,fat,carbs,serving_size,is_custom')
+    .ilike('name', `%${search}%`)
+    .order('name')
+    .limit(30)
+  if (error) throw new Error(error.message)
+  return ((data ?? []) as Row[]).map((row) => ({
+    id: text(row.id),
+    name: text(row.name),
+    calories: num(row.calories),
+    protein: num(row.protein),
+    fat: num(row.fat),
+    carbs: num(row.carbs),
+    servingSize: num(row.serving_size, 100),
+    isCustom: Boolean(row.is_custom),
+  }))
+}
+
+export async function saveCustomCatalogFood(userId: string, input: FoodInput, foodItemId: string): Promise<void> {
+  const servingSize = input.servingGrams ?? 100
+  const row = {
+    name: input.name.trim(),
+    calories: input.kcalPer100g * servingSize / 100,
+    protein: input.proteinPer100g * servingSize / 100,
+    fat: input.fatPer100g * servingSize / 100,
+    carbs: input.carbsPer100g * servingSize / 100,
+    serving_size: servingSize,
+    is_custom: true,
+    user_id: userId,
+    food_item_id: foodItemId,
+  }
+  const existing = await getSupabase().from('food_catalog')
+    .select('id').eq('user_id', userId).eq('food_item_id', foodItemId).maybeSingle()
+  if (existing.error) throw new Error(existing.error.message)
+  const result = existing.data
+    ? await getSupabase().from('food_catalog').update(row).eq('id', existing.data.id).eq('user_id', userId)
+    : await getSupabase().from('food_catalog').insert(row)
+  if (result.error) throw new Error(result.error.message)
+}
+
 export async function createFood(userId: string, input: FoodInput): Promise<string> {
   const withBarcode = await barcodeColumnExists()
   const { data, error } = await getSupabase()
@@ -547,36 +602,68 @@ export async function reorder(table: 'meal_types' | 'measurement_types' | 'water
 }
 
 export async function deleteMeal(userId: string, id: string): Promise<void> {
-  const { error } = await getSupabase().from('meal_types').delete().eq('id', id).eq('user_id', userId)
+  const supabase = getSupabase()
+  const fallback = await supabase.from('meal_types')
+    .select('id').eq('user_id', userId).eq('is_visible', true).neq('id', id).order('sort_order').limit(1).maybeSingle()
+  if (fallback.error) throw new Error(fallback.error.message)
+  if (!fallback.data) throw new Error('Спочатку створіть іншу секцію: записи їжі потрібно зберегти.')
+  const moved = await supabase.from('food_logs').update({ meal_type_id: fallback.data.id })
+    .eq('user_id', userId).eq('meal_type_id', id)
+  if (moved.error) throw new Error(moved.error.message)
+  const { error } = await supabase.from('meal_types').delete().eq('id', id).eq('user_id', userId)
   if (error) throw new Error(error.message)
 }
 
 export async function insertFoodLog(userId: string, input: FoodLogInput): Promise<void> {
-  const id = newId()
-  const row = {
-    id,
-    user_id: userId,
-    log_date: input.logDate,
-    meal_type_id: input.mealTypeId,
-    food_item_id: input.foodItemId,
-    name: input.name,
-    grams: input.grams,
-    portion: input.portion,
-    unit: input.unit,
-    kcal: input.kcal,
-    protein_g: input.proteinG,
-    fat_g: input.fatG,
-    carbs_g: input.carbsG,
-  }
-  const optimistic: FoodLog = { ...input, id }
+  await insertFoodLogs(userId, [input])
+}
+
+export async function insertFoodLogs(userId: string, inputs: FoodLogInput[]): Promise<void> {
+  if (inputs.length === 0) return
+  const entries = inputs.map((input) => {
+    const id = newId()
+    return {
+      id,
+      row: {
+        id,
+        user_id: userId,
+        log_date: input.logDate,
+        meal_type_id: input.mealTypeId,
+        food_item_id: input.foodItemId,
+        name: input.name,
+        grams: input.grams,
+        portion: input.portion,
+        unit: input.unit,
+        kcal: input.kcal,
+        protein_g: input.proteinG,
+        fat_g: input.fatG,
+        carbs_g: input.carbsG,
+      },
+      optimistic: { ...input, id } satisfies FoodLog,
+    }
+  })
   if (!navigator.onLine) {
-    queueOfflineWrite(userId, { table: 'food_logs', row, conflict: 'id', optimistic: { kind: 'food', value: optimistic } })
+    for (const entry of entries) {
+      queueOfflineWrite(userId, {
+        table: 'food_logs',
+        row: entry.row,
+        conflict: 'id',
+        optimistic: { kind: 'food', value: entry.optimistic },
+      })
+    }
     return
   }
-  const { error } = await getSupabase().from('food_logs').insert(row)
+  const { error } = await getSupabase().from('food_logs').insert(entries.map((entry) => entry.row))
   if (error) {
     if (isNetworkError(error.message)) {
-      queueOfflineWrite(userId, { table: 'food_logs', row, conflict: 'id', optimistic: { kind: 'food', value: optimistic } })
+      for (const entry of entries) {
+        queueOfflineWrite(userId, {
+          table: 'food_logs',
+          row: entry.row,
+          conflict: 'id',
+          optimistic: { kind: 'food', value: entry.optimistic },
+        })
+      }
       return
     }
     throw new Error(error.message)
@@ -977,6 +1064,23 @@ export async function saveMeasurementType(
     is_builtin: false,
   })
   if (error) throw new Error(error.message)
+}
+
+export async function createMeasurementType(
+  userId: string,
+  input: { name: string; unit: string; targetValue: number | null; sortOrder: number },
+): Promise<string> {
+  const { data, error } = await getSupabase().from('measurement_types').insert({
+    user_id: userId,
+    name: input.name,
+    unit: input.unit,
+    target_value: input.targetValue,
+    sort_order: input.sortOrder,
+    is_hidden: false,
+    is_builtin: false,
+  }).select('id').single()
+  if (error) throw new Error(error.message)
+  return text((data as Row).id)
 }
 
 export async function updateMeasurementVisibility(userId: string, id: string, isHidden: boolean): Promise<void> {

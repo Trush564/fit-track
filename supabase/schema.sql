@@ -598,9 +598,9 @@ begin
 
   insert into public.water_presets (user_id, label, amount_ml, sort_order)
   values
-    (new.id, 'Ковток', 150, 1),
-    (new.id, 'Склянка', 250, 2),
-    (new.id, 'Пляшка', 500, 3);
+    (new.id, 'Склянка 250 мл', 250, 1),
+    (new.id, 'Кружка 300 мл', 300, 2),
+    (new.id, 'Пляшка 500 мл', 500, 3);
 
   return new;
 end;
